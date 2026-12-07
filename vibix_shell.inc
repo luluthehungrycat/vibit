@@ -264,9 +264,10 @@ readline:
     syscall
     add rsp, 16
 
+    cmp rax, -11                    ; -EAGAIN: the kernel blocked us until
+    je .readline_loop               ; input arrived, retry
     test rax, rax
-    jl .eof                         ; error → end of input
-    jz .readline_loop               ; no data yet (non-blocking TTY), retry
+    jle .eof                        ; 0 = end of file (Ctrl-D), < 0 = error
 
     mov al, [rsp - 16]              ; reload the byte we read
 
