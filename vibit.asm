@@ -1,21 +1,27 @@
 ;==============================================================================
 ; vibit.asm — VIBIT: VIBIX Init and Service Manager (PID 1)
 ;
-; Version 0.2.0
+; Version 0.3.0
 ;
 ; Architecture:
 ;   _start → getpid() → PID 1: spawn services, reaper loop with respawn
 ;                      → non-PID-1: dispatch via r12 to service function
 ;
-; Service dispatch via r12 convention:
-;   Parent sets r12 = SERVICE_ID before sys_fork.
-;   r12 is preserved through fork (kernel copies register state).
-;   Child reads r12 → dispatches to function from service table.
+; Service dispatch:
+;   VIBIX fork starts the child with every register except RAX cleared, so
+;   the parent stores the service ID in spawn_id before sys_fork and the
+;   child reads it from its copy of the image.
 ;
-; Shutdown IPC:
-;   Shell writes to shutdown_flag in shared address space
-;   (no per-process page tables in VIBIX — all processes share same map).
-;   PID 1 checks flag on each iteration of reaper loop.
+; Shutdown protocol (exit status, not shared memory):
+;   Every VIBIX process has its own page tables, so a child cannot write a
+;   flag that PID 1 sees. The shell's exit status is the value the kernel
+;   carries from the shell to PID 1 through waitpid. When the shell service
+;   exits with SHELL_STATUS_POWEROFF (250) PID 1 powers off; with
+;   SHELL_STATUS_REBOOT (251) it reboots. Any other status respawns the
+;   shell.
+;
+; Environment:
+;   The shell is started with default_envp (PATH=/bin, HOME=/).
 ;
 ; Build:
 ;   nasm -f bin -o vibit.bin vibit.asm -I ./
@@ -50,11 +56,11 @@ REBOOT_POWEROFF equ 0x4321fedc
 REBOOT_RESTART  equ 0xcdef0123
 
 ;==============================================================================
-; Shutdown flag values — written by child processes, polled by PID 1
+; Reserved shell exit statuses (keep in sync with vish
+; POWEROFF_REQUEST_STATUS / REBOOT_REQUEST_STATUS)
 ;==============================================================================
-SHUTDOWN_NONE     equ 0
-SHUTDOWN_REBOOT   equ 1
-SHUTDOWN_POWEROFF equ 2
+SHELL_STATUS_POWEROFF equ 250
+SHELL_STATUS_REBOOT   equ 251
 
 ;==============================================================================
 ; Service descriptor structure (3 qwords per entry)
@@ -89,12 +95,9 @@ _start:
     cmp rax, 1
     je .init
 
-    ; ── Child process dispatch ──
-    ; r12 = service_id (set by parent before fork, preserved through fork)
-    ; After exec(): kernel resets RIP to 0x2000000, but user registers
-    ; (including r12) are preserved from the exec'ing process.  If r12
-    ; is out of range OR equals SVC_INIT (0, reserved for PID 1), we
-    ; fall through to the default shell service.
+    ; ── Not PID 1 (VIBIT was exec'd by another process) ──
+    ; r12 holds no service ID here (exec starts with cleared registers), so
+    ; an out-of-range value or SVC_INIT falls back to the shell service.
     cmp r12, svc_count
     jae .set_shell_fallback
     test r12, r12                   ; SVC_INIT (0) is PID 1 only
@@ -109,8 +112,6 @@ _start:
 
 .init:
     ; ── Init (PID 1) ──
-    mov qword [rel shutdown_flag], SHUTDOWN_NONE
-
     lea rsi, [str_banner]
     call print
 
@@ -155,10 +156,10 @@ service_shell:
     call print
     lea rsi, [str_newline]
     call print
-    ; exec("/bin/vish", ["vish", NULL], envp)
+    ; exec("/bin/vish", ["vish", NULL], default_envp)
     lea rdi, [rel str_path_vish]
     lea rsi, [rel vish_argv]
-    mov rdx, [rel saved_envp]
+    lea rdx, [rel default_envp]
     mov rax, SYS_EXEC
     syscall
     ; Exec failed — exit with code 1
@@ -208,7 +209,13 @@ spawn_all:
     jz .child                           ; child: rax = 0
     jl .error                           ; error: rax < 0
 
-    ; Parent: announce success
+    ; Parent: remember the shell's PID so the reaper can supervise it.
+    ; Read the service ID from memory: a syscall that reschedules resumes
+    ; with cleared registers.
+    cmp qword [rel spawn_id], SVC_SHELL
+    jne .announce
+    mov [rel shell_pid], rax
+.announce:
     lea rsi, [str_done]
     call print
     jmp .next
@@ -234,29 +241,23 @@ spawn_all:
     ret
 
 ;==============================================================================
-; reaper_loop — infinite waitpid(-1) loop with respawn and shutdown
+; reaper_loop — waitpid(-1, &wait_status) loop with respawn and shutdown
 ;
 ; On each child exit:
-;   1. Reap the zombie
-;   2. Check shutdown flag (child may have set it)
-;   3. If flag set → poweroff or reboot
-;   4. If shell exited → respawn a new instance
+;   1. Reap the zombie and print its PID and exit status
+;   2. A child other than the shell service is only logged
+;   3. Shell status 250 → poweroff, 251 → reboot
+;   4. Any other shell status → respawn a new shell
 ;
-; waitpid detail: RAX=0 when blocked parent resumes (kernel limitation).
-; We just retry the waitpid.
+; waitpid detail: when the call blocks, VIBIX resumes it with RAX=0 and all
+; other registers cleared, so every retry reloads its arguments.
 ;==============================================================================
 reaper_loop:
 .loop:
-    ; Check shutdown flag (non-blocking poll before waitpid)
-    mov r8, [rel shutdown_flag]
-    test r8, r8
-    jnz .shutdown
-
-    ; waitpid(-1, NULL, 0) — blocks until a child exits
+    mov qword [rel wait_status], 0
     mov rax, SYS_WAITPID
-    xor edi, edi
-    dec rdi                         ; pid = -1 (any child)
-    xor esi, esi                    ; wstatus = NULL
+    mov rdi, -1                     ; any child
+    lea rsi, [rel wait_status]
     xor edx, edx                    ; flags = 0 (blocking)
     syscall
 
@@ -267,24 +268,33 @@ reaper_loop:
     jz .loop                        ; RAX=0: was blocked, retry
 
     ; ── Reaped child PID in rax ──
-    push rax
+    mov [rel reaped_pid], rax
     lea rsi, [str_reaped]
     call print
-    pop rax
+    mov rax, [rel reaped_pid]
+    call print_decimal
+    lea rsi, [str_reaped_status]
+    call print
+    movzx eax, byte [rel wait_status]
     call print_decimal
     lea rsi, [str_newline]
     call print
 
-    ; Check shutdown flag (child may have set it before exiting)
-    mov r8, [rel shutdown_flag]
-    test r8, r8
-    jnz .shutdown
+    mov rax, [rel reaped_pid]
+    cmp rax, [rel shell_pid]
+    jne .loop                       ; not the shell service
 
-    ; Respawn shell
+    movzx eax, byte [rel wait_status]
+    cmp eax, SHELL_STATUS_POWEROFF
+    je .poweroff_request
+    cmp eax, SHELL_STATUS_REBOOT
+    je .reboot_request
+
+.respawn:
     lea rsi, [str_respawn]
     call print
 
-    mov r12, SVC_SHELL
+    mov qword [rel spawn_id], SVC_SHELL
     mov rax, SYS_FORK
     syscall
 
@@ -292,14 +302,12 @@ reaper_loop:
     jz .child_respawn
     jl .respawn_error
 
+    mov [rel shell_pid], rax
     lea rsi, [str_done]
     call print
     jmp .loop
 
 .child_respawn:
-    ; Dispatch through the service table — same path as spawn_all's children.
-    ; r12 = SVC_SHELL was set before fork above, but we load from the table
-    ; directly for clarity and to keep the dispatch logic in one place.
     mov rsp, 0x2003000
     lea rbx, [svc_table]
     mov rax, [rbx + SVC_SHELL * SVC_SIZE + SVC_FUNC]
@@ -320,17 +328,20 @@ reaper_loop:
     syscall
     jmp .loop
 
-.shutdown:
-    lea rsi, [str_shutdown_msg]
+.poweroff_request:
+    lea rsi, [str_shell_poweroff]
     call print
-    mov r8, [rel shutdown_flag]
-    cmp r8, SHUTDOWN_REBOOT
-    je .do_reboot
     call poweroff
-    jmp .loop
-.do_reboot:
+    jmp .shutdown_failed
+.reboot_request:
+    lea rsi, [str_shell_reboot]
+    call print
     call reboot
-    jmp .loop
+.shutdown_failed:
+    ; sys_reboot returned: the request was refused. Keep the system usable.
+    lea rsi, [str_shutdown_failed]
+    call print
+    jmp .respawn
 
 ;==============================================================================
 ; poweroff — syscall 7 with REBOOT_POWEROFF
@@ -433,7 +444,7 @@ print_decimal:
 ;==============================================================================
 ; String constants
 ;==============================================================================
-str_banner:        db "VIBIT v0.2.0: PID 1 init", 0x0A, 0
+str_banner:        db "VIBIT v0.3.0: PID 1 init", 0x0A, 0
 str_spawn:         db "VIBIT: spawning ", 0
 str_done:          db " ...done", 0x0A, 0
 str_fail:          db " ...failed", 0x0A, 0
@@ -448,42 +459,20 @@ str_svc_init:      db "init", 0
 str_svc_shell:     db "shell", 0
 str_svc_init_msg:  db "VIBIT: init task complete", 0x0A, 0
 str_svc_shell_msg: db "VIBIT: starting shell", 0x0A, 0
-str_shutdown_msg:  db "VIBIT: shutdown requested", 0x0A, 0
+str_reaped_status: db " status ", 0
+str_shell_poweroff: db "VIBIT: shell requested poweroff", 0x0A, 0
+str_shell_reboot:  db "VIBIT: shell requested reboot", 0x0A, 0
+str_shutdown_failed: db "VIBIT: shutdown request failed", 0x0A, 0
 
 ; ── Spawn IPC (fork service_id passthrough) ──────────────────────────────────
 ; VIBIX fork zeros all user registers in the child's register frame.
 ; We save the service_id here before SYS_FORK so the child can read it.
 spawn_id: dq 0
 
-; ── Environment pointer saved from _start (r15 = envp) ──────────────────────
-saved_envp: dq 0
-
-; ── Shutdown IPC flag (protocol address for vish) ──────────────────────────
-;
-; Protocol:
-;   Any process writes one of the SHUTDOWN_* values below to this flag.
-;   PID 1 polls it on each iteration of the reaper loop (before and after
-;   waitpid).  When non-zero, PID 1 prints the shutdown message and calls
-;   sys_reboot with the appropriate magic.
-;
-;   Address: Fixed offset in the flat binary at 0x2000000.  Because VIBIX
-;   has no per-process page tables, all processes share the same address
-;   space — a write from any child is instantly visible to PID 1.
-;
-;   Values:  SHUTDOWN_NONE=0    (no action)
-;            SHUTDOWN_REBOOT=1  (calls reboot → sys_reboot RESTART)
-;            SHUTDOWN_POWEROFF=2 (calls poweroff → sys_reboot POWEROFF)
-;
-;   vish (vibix_shell.inc) writes to this via RIP-relative addressing:
-;       mov dword [rel shutdown_flag], SHUTDOWN_POWEROFF
-;       mov dword [rel shutdown_flag], SHUTDOWN_REBOOT
-;
-;   PID 1 reads it in reaper_loop:
-;       mov r8, [rel shutdown_flag]
-;       test r8, r8
-;       jnz .shutdown
-;=======================================================================;
-shutdown_flag: dq SHUTDOWN_NONE
+; ── Reaper state ────────────────────────────────────────────────────────────
+shell_pid:   dq 0                 ; PID of the running shell service
+reaped_pid:  dq 0                 ; PID returned by the last waitpid
+wait_status: dq 0                 ; exit status written by waitpid
 
 ;==============================================================================
 ; Include shared VIBIX service implementations
@@ -505,3 +494,12 @@ vish_argv:
 
 str_path_vish:  db "/bin/vish", 0
 str_vish_name:  db "vish", 0
+
+; envp for the shell service
+default_envp:
+    dq str_env_path
+    dq str_env_home
+    dq 0                                 ; null-terminated
+
+str_env_path:   db "PATH=/bin", 0
+str_env_home:   db "HOME=/", 0
