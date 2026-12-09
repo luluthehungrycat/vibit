@@ -1,0 +1,5 @@
+# Build outputs: regenerate with `make`. Committed copies went stale because
+# a fresh checkout makes them look newer than vibit.asm to make.
+/vibit.bin
+/vibit.lst
+qemu.log
