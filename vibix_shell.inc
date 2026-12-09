@@ -139,31 +139,33 @@ shell:
     jmp .shell_loop
 
 ; ── Poweroff/reboot builtins (VIBIT shutdown IPC) ─────────────────────────
-; These set the shared-memory shutdown_flag and then exit.
-; PID 1 (init) checks shutdown_flag in reaper loop → calls poweroff/reboot.
+; These exit with a reserved status. PID 1 reads the shell's exit status
+; from waitpid and powers off (250) or reboots (251). See vibit.asm.
 .check_poweroff:
     lea rsi, [rel str_poweroff_cmd]
     call strcmp
     test rax, rax
     jnz .check_reboot
-    mov dword [rel shutdown_flag], SHUTDOWN_POWEROFF
     lea rsi, [rel str_poweroff_msg]
     mov rdi, 1
     call write_str
     call write_newline
-    jmp .exit_shell
+    mov edi, SHELL_STATUS_POWEROFF
+    xor eax, eax                    ; SYS_EXIT
+    syscall
 
 .check_reboot:
     lea rsi, [rel str_reboot_cmd]
     call strcmp
     test rax, rax
     jnz .check_empty
-    mov dword [rel shutdown_flag], SHUTDOWN_REBOOT
     lea rsi, [rel str_reboot_msg]
     mov rdi, 1
     call write_str
     call write_newline
-    jmp .exit_shell
+    mov edi, SHELL_STATUS_REBOOT
+    xor eax, eax                    ; SYS_EXIT
+    syscall
 
 .check_empty:
     ; Empty command name (shouldn't happen)

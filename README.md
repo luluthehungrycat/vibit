@@ -45,6 +45,26 @@ VIBIT provides `poweroff` and `reboot` routines that invoke the VIBIX
 | `REBOOT_POWEROFF` | `0x4321fedc` |
 | `REBOOT_RESTART` | `0xcdef0123` |
 
+#### Shell-requested shutdown (exit-status protocol)
+
+Every VIBIX process has its own address space, so the shell cannot set a flag
+in VIBIT's memory. Instead the shell asks for a shutdown with its exit status,
+which crosses the process boundary through `waitpid`:
+
+| Shell exit status | VIBIT action |
+|-------------------|--------------|
+| `250` | print `VIBIT: shell requested poweroff`, call `reboot(POWER_OFF)` |
+| `251` | print `VIBIT: shell requested reboot`, call `reboot(RESTART)` |
+| anything else | print `VIBIT: respawning shell...` and fork a new shell |
+
+VIBIT logs each reaped child as `VIBIT: reaped child <pid> status <status>`.
+It only acts on the PID it recorded for the shell service. If `reboot` returns
+(the kernel refused), VIBIT prints `VIBIT: shutdown request failed` and
+respawns the shell, so the system stays usable.
+
+The shell is started with `argv = ["vish"]` and the default environment
+`PATH=/bin`, `HOME=/`.
+
 ## Syscall Interface (VIBIX ABI)
 
 | # | Name | Description |
